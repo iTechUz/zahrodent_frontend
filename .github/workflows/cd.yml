@@ -201,10 +201,17 @@ jobs:
           SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id
           chmod 600 ~/.ssh/id
 
           ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
+            "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
+
+          chmod 600 ~/.ssh/config
 
       # Health check yoki commit tekshiruvi o'tmasa oldingi image bilan container qayta ko'tariladi.
       - name: Deploy

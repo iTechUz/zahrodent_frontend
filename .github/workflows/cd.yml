@@ -217,7 +217,7 @@ jobs:
       - name: Deploy
         run: |
           # shellcheck disable=SC2029 # qiymatlar runner'da ochiladi (ataylab)
-          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' bash -s" << 'EOF'
+          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' HOST_PORT='$HOST_PORT' bash -s" << 'EOF'
 
           printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
             "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config

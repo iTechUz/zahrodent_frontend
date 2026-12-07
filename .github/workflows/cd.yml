@@ -152,10 +152,8 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-
     environment:
       name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
-
     env:
       DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
       SERVER_HOST: ${{ vars.SERVER_HOST }}
@@ -166,6 +164,7 @@ jobs:
       HOST_PORT: ${{ vars.HOST_PORT }}
       
     steps:
+      # Tag = qisqa commit sha (7 belgi), masalan 10449/zahrodent_admin:8d777fa
       # Image va commit
       - name: Set image
         run: |
@@ -207,14 +206,15 @@ jobs:
 
           ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
-          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
-            "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
-
-      # Deploy + Health check + Version check + Rollback
+      # Health check yoki commit tekshiruvi o'tmasa oldingi image bilan container qayta ko'tariladi.
       - name: Deploy
         run: |
-          # shellcheck disable=SC2029
-          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' HOST_PORT='$HOST_PORT' bash -s" << 'EOF'
+          # shellcheck disable=SC2029 # qiymatlar runner'da ochiladi (ataylab)
+          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' bash -s" << 'EOF'
+
+          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
+            "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
+            
             set -u
 
             echo "================================"
@@ -253,6 +253,7 @@ jobs:
             # Health check
             healthy() {
               for _ in $(seq 1 30); do
+                curl -fsS http://127.0.0.1:8083/healthz >/dev/null 2>&1 && return 0
                 if curl -fsS \
                   "http://127.0.0.1:${HOST_PORT}/healthz" \
                   >/dev/null 2>&1; then
@@ -264,6 +265,15 @@ jobs:
 
               return 1
             }
+            # Ishlayotgan konteyner aynan shu commit'dan build bo'lganini tasdiqlaydi.
+            version_ok() {
+              curl -fsS http://127.0.0.1:8083/version.json 2>/dev/null | grep -q "\"commit\":\"$COMMIT\""
+            }
+            run "$IMAGE"
+            if healthy && version_ok; then echo "✅ Healthy: $IMAGE (commit $COMMIT)"; exit 0; fi
+            echo "❌ Health/version check failed"
+            curl -sS http://127.0.0.1:8083/version.json || true
+            docker logs --tail 100 "$CONTAINER"
 
             # Commit check
             version_ok() {

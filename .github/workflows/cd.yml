@@ -87,24 +87,21 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # ARM64 image build + push
+            # ARM64 image build + push
       - name: Docker build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/arm64
           push: true
+          tags: |
+            ${{ env.IMAGE }}
+            ${{ env.IMAGE_NAME }}:latest
           build-args: |
             VITE_API_URL=${{ vars.VITE_API_URL }}
             VITE_TELEGRAM_BOT_USERNAME=${{ vars.VITE_TELEGRAM_BOT_USERNAME }}
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
-          tags: |
-            ${{ env.IMAGE }}
-            ${{ env.IMAGE_NAME }}:latest
-          labels: |
-            org.opencontainers.image.revision=${{ env.COMMIT }}
-            org.opencontainers.image.version=${{ env.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

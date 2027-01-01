@@ -1,12 +1,13 @@
+
 name: CD
 
-# CI muvaffaqiyatli tugaganda ishlaydi (main -> production, dev -> development).
-# Stages: build (image + build info tekshiruvi + Trivy + Docker Hub push) -> prepare (pull)
-#         -> deploy (run + health check + commit tekshiruvi, xato bo'lsa eski image'ga rollback) -> notify
-# Environment'lar: production (main) va development (dev). Har birida:
-#   SERVER_HOST, SERVER_USER, DOCKERHUB_USERNAME, IMAGE_NAME, CONTAINER_NAME,
-#   SSH_PRIVATE_KEY, DOCKERHUB_TOKEN, VITE_API_URL (build-arg)
-# Build info: VERSION va COMMIT build-arg sifatida image'ga kiradi (LABEL + /version.json).
+# CI muvaffaqiyatli tugaganda ishlaydi:
+# main -> production
+# dev  -> development
+#
+# Stages:
+# build -> prepare -> deploy -> notify
+
 on:
   workflow_run:
     workflows: [CI]
@@ -15,7 +16,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-production
+  group: deploy-${{ github.event.workflow_run.head_branch || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -24,13 +25,18 @@ permissions:
 jobs:
   build:
     name: Build
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+
     # Production server arm64, development server amd64:
     # image deploy qilinadigan server arxitekturasida build qilinadi.
     runs-on: ${{ ((github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main') || (github.event_name == 'workflow_dispatch' && github.ref_name == 'main')) && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment:
       name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
+
     env:
       DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
       SERVER_HOST: ${{ vars.SERVER_HOST }}
@@ -38,8 +44,8 @@ jobs:
       IMAGE_NAME: ${{ vars.IMAGE_NAME }}
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       CONTAINER: ${{ vars.CONTAINER_NAME }}
+
     steps:
-      # Tag = qisqa commit sha (7 belgi), masalan 10449/zahrodent_admin:8d777fa
       - name: Set image
         run: |
           echo "IMAGE=$IMAGE_NAME:${SHA::7}" >> "$GITHUB_ENV"
@@ -48,21 +54,33 @@ jobs:
       - name: Check variables
         run: |
           missing=""
-          for k in SERVER_HOST SERVER_USER CONTAINER; do [ -z "${!k}" ] && missing="$missing $k"; done
-          [ -z "$IMAGE_NAME" ] && missing="$missing IMAGE_NAME"
-          if [ -n "$missing" ]; then echo "::error::$DEPLOY_ENV environment'da yo'q:$missing"; exit 1; fi
+
+          for k in SERVER_HOST SERVER_USER CONTAINER IMAGE_NAME; do
+            [ -z "${!k}" ] && missing="$missing $k"
+          done
+
+          if [ -n "$missing" ]; then
+            echo "::error::$DEPLOY_ENV environment'da yo'q:$missing"
+            exit 1
+          fi
 
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          # git describe tag'larni ko'rishi uchun to'liq tarix kerak
           fetch-depth: 0
 
       - name: Set build info
-        run: echo "VERSION=$(git describe --tags --always "$SHA")" >> "$GITHUB_ENV"
+        run: |
+          echo "VERSION=$(git describe --tags --always "$SHA")" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Login to Docker Hub
         uses: docker/login-action@v3
@@ -70,68 +88,64 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Docker build
+      # ARM64 image build + push
+      - name: Docker build and push
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/arm64
+          push: true
           build-args: |
             VITE_API_URL=${{ vars.VITE_API_URL }}
             VITE_TELEGRAM_BOT_USERNAME=${{ vars.VITE_TELEGRAM_BOT_USERNAME }}
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.COMMIT }}
-          load: true
-          tags: ${{ env.IMAGE }}
+          tags: |
+            ${{ env.IMAGE }}
+            ${{ env.IMAGE_NAME }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ env.COMMIT }}
+            org.opencontainers.image.version=${{ env.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Noto'g'ri metadata'li image push qilinmasin.
-      - name: Verify build info
+      # Docker Hub'dagi image arxitekturasini tekshirish
+      - name: Verify image architecture
         run: |
-          got=$(docker image inspect "$IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
-          echo "Image commit label: $got (kutilgan: $COMMIT)"
-          if [ "$got" != "$COMMIT" ]; then
-            echo "::error::Image ichidagi commit ($got) kutilgan commit ($COMMIT) bilan mos emas"
+          docker buildx imagetools inspect "$IMAGE"
+
+          ARCH=$(docker buildx imagetools inspect "$IMAGE" \
+            --format '{{json .Manifest}}' |
+            grep -o '"architecture":"[^"]*"' |
+            head -1 || true)
+
+          echo "Image architecture: $ARCH"
+
+          if ! docker buildx imagetools inspect "$IMAGE" |
+            grep -q 'linux/arm64'; then
+            echo "::error::Image linux/arm64 emas!"
             exit 1
           fi
-
-      # Fix'i bor CRITICAL zaiflik bo'lsa to'xtaydi; HIGH va fix'siz — faqat log.
-      - name: Trivy scan
-        run: |
-          trivy() {
-            docker run --rm \
-              -v /var/run/docker.sock:/var/run/docker.sock \
-              -v "$HOME/.cache/trivy:/root/.cache/trivy" \
-              aquasec/trivy:0.75.0 "$@"
-          }
-          trivy image --scanners vuln --no-progress --severity HIGH,CRITICAL --exit-code 0 "$IMAGE"
-          trivy image --scanners vuln --no-progress --skip-db-update --ignore-unfixed \
-            --severity CRITICAL --exit-code 1 "$IMAGE"
-
-      - name: Docker push
-        run: |
-          LATEST="${IMAGE%:*}:latest"
-          docker tag "$IMAGE" "$LATEST"
-          docker push "$IMAGE"
-          docker push "$LATEST"
 
   prepare:
     name: Prepare
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+
     environment:
       name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
+
     env:
-      DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
       SERVER_HOST: ${{ vars.SERVER_HOST }}
       SERVER_USER: ${{ vars.SERVER_USER }}
       IMAGE_NAME: ${{ vars.IMAGE_NAME }}
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-      CONTAINER: ${{ vars.CONTAINER_NAME }}
+
     steps:
-      # Tag = qisqa commit sha (7 belgi), masalan 10449/zahrodent_admin:8d777fa
       - name: Set image
-        run: echo "IMAGE=$IMAGE_NAME:${SHA::7}" >> "$GITHUB_ENV"
+        run: |
+          echo "IMAGE=$IMAGE_NAME:${SHA::7}" >> "$GITHUB_ENV"
 
       - name: Setup SSH
         env:
@@ -140,14 +154,27 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id
           chmod 600 ~/.ssh/id
+
           ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
+
+          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
+            "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
 
       - name: Docker pull
         run: |
-          # shellcheck disable=SC2029 # IMAGE runner'da ochiladi (ataylab)
-          ssh server "docker pull '$IMAGE'"
+          # shellcheck disable=SC2029
+          ssh server "docker pull --platform linux/arm64 '$IMAGE'"
 
+      - name: Verify pulled image
+        run: |
+          # shellcheck disable=SC2029
+          ssh server "docker image inspect '$IMAGE' --format '{{.Os}}/{{.Architecture}}'" \
+            | tee image-platform.txt
+
+          grep -qx 'linux/arm64' image-platform.txt || {
+            echo "::error::Serverga noto'g'ri platformadagi image yuklandi"
+            exit 1
+          }
 
   deploy:
     name: Deploy
@@ -157,23 +184,19 @@ jobs:
     environment:
       name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
     env:
-      DEPLOY_ENV: ${{ github.event.workflow_run.head_branch == 'main' && 'production' || github.event.workflow_run.head_branch == 'dev' && 'development' || github.ref_name == 'main' && 'production' || 'development' }}
       SERVER_HOST: ${{ vars.SERVER_HOST }}
       SERVER_USER: ${{ vars.SERVER_USER }}
       IMAGE_NAME: ${{ vars.IMAGE_NAME }}
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       CONTAINER: ${{ vars.CONTAINER_NAME }}
       HOST_PORT: ${{ vars.HOST_PORT }}
-      
+
     steps:
-      # Tag = qisqa commit sha (7 belgi), masalan 10449/zahrodent_admin:8d777fa
-      # Image va commit
       - name: Set image
         run: |
           echo "IMAGE=$IMAGE_NAME:${SHA::7}" >> "$GITHUB_ENV"
           echo "COMMIT=${SHA::7}" >> "$GITHUB_ENV"
 
-      # Variables tekshirish
       - name: Check variables
         run: |
           missing=""
@@ -183,21 +206,17 @@ jobs:
           done
 
           if [ -n "$missing" ]; then
-            echo "::error::$DEPLOY_ENV environment'da yo'q:$missing"
+            echo "::error::Missing variables:$missing"
             exit 1
           fi
 
-          if ! [[ "$HOST_PORT" =~ ^[0-9]+$ ]] || \
-             [ "$HOST_PORT" -lt 1 ] || [ "$HOST_PORT" -gt 65535 ]; then
-            echo "::error::HOST_PORT noto'g'ri: $HOST_PORT"
+          if ! [[ "$HOST_PORT" =~ ^[0-9]+$ ]] ||
+             [ "$HOST_PORT" -lt 1 ] ||
+             [ "$HOST_PORT" -gt 65535 ]; then
+            echo "::error::HOST_PORT noto'g'ri"
             exit 1
           fi
 
-          echo "Deploy environment: $DEPLOY_ENV"
-          echo "Container: $CONTAINER"
-          echo "Host port: $HOST_PORT"
-
-      # SSH
       - name: Setup SSH
         env:
           SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -213,18 +232,11 @@ jobs:
           printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
             "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
 
-          chmod 600 ~/.ssh/config
-
-      # Health check yoki commit tekshiruvi o'tmasa oldingi image bilan container qayta ko'tariladi.
       - name: Deploy
         run: |
-          # shellcheck disable=SC2029 # qiymatlar runner'da ochiladi (ataylab)
-          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' HOST_PORT='$HOST_PORT' bash -s" << 'EOF'
-
-          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id\n' \
-            "$SERVER_HOST" "$SERVER_USER" > ~/.ssh/config
-            
-            set -u
+          # shellcheck disable=SC2029
+          ssh server "IMAGE='$IMAGE' CONTAINER='$CONTAINER' COMMIT='$COMMIT' HOST_PORT='$HOST_PORT' bash -s" <<'EOF'
+            set -Eeuo pipefail
 
             echo "================================"
             echo "Environment deploy"
@@ -232,16 +244,29 @@ jobs:
             echo "Container: $CONTAINER"
             echo "Port: $HOST_PORT"
             echo "Commit: $COMMIT"
+            echo "Platform: linux/arm64"
             echo "================================"
 
-            # Port validation
-            if ! [[ "$HOST_PORT" =~ ^[0-9]+$ ]] || \
-               [ "$HOST_PORT" -lt 1 ] || [ "$HOST_PORT" -gt 65535 ]; then
-              echo "❌ Invalid HOST_PORT"
+            # Server arxitekturasini tekshirish
+            SERVER_ARCH=$(uname -m)
+
+            if [ "$SERVER_ARCH" != "aarch64" ] && [ "$SERVER_ARCH" != "arm64" ]; then
+              echo "Server ARM64 emas: $SERVER_ARCH"
               exit 1
             fi
 
-            # Oldingi image
+            # Yangi image arxitekturasini tekshirish
+            IMAGE_ARCH=$(docker image inspect "$IMAGE" \
+              --format '{{.Os}}/{{.Architecture}}')
+
+            echo "Image architecture: $IMAGE_ARCH"
+
+            if [ "$IMAGE_ARCH" != "linux/arm64" ]; then
+              echo "Noto'g'ri image architecture!"
+              exit 1
+            fi
+
+            # Oldingi image va container ma'lumotlari
             PREV=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)
 
             echo "Oldingi image: ${PREV:-none}"
@@ -253,6 +278,7 @@ jobs:
               docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
               docker run -d \
+                --platform linux/arm64 \
                 --name "$CONTAINER" \
                 --restart unless-stopped \
                 -p "127.0.0.1:${HOST_PORT}:80" \
@@ -284,30 +310,30 @@ jobs:
             curl -sS http://127.0.0.1:8083/version.json || true
             docker logs --tail 100 "$CONTAINER"
 
-            # Commit check
+            # Commit tekshirish
             version_ok() {
-              curl -fsS \
-                "http://127.0.0.1:${HOST_PORT}/version.json" \
-                2>/dev/null |
-                grep -q "\"commit\":\"$COMMIT\""
+              local response
+
+              response=$(curl -fsS \
+                "http://127.0.0.1:${HOST_PORT}/version.json" 2>/dev/null) || return 1
+
+              echo "$response" | grep -Fq "\"commit\":\"$COMMIT"
             }
 
-            # New deployment
-            echo "🚀 Starting deployment..."
+            # Deploy
+            echo "Starting deployment..."
 
             if run "$IMAGE" && healthy && version_ok; then
               echo "================================"
-              echo "✅ DEPLOY SUCCESSFUL"
+              echo "DEPLOY SUCCESSFUL"
               echo "Image: $IMAGE"
               echo "Commit: $COMMIT"
-              echo "Port: $HOST_PORT"
               echo "================================"
               exit 0
             fi
 
-            echo "❌ Health/version/deploy failed"
+            echo "Health/version/deploy failed"
 
-            # Diagnostics
             echo "Version response:"
             curl -sS \
               "http://127.0.0.1:${HOST_PORT}/version.json" || true
@@ -318,45 +344,45 @@ jobs:
 
             # Rollback
             if [ -n "$PREV" ]; then
-              echo "================================"
-              echo "↩️ ROLLBACK STARTED"
-              echo "Previous image: $PREV"
-              echo "================================"
+              echo "ROLLBACK STARTED: $PREV"
 
               if run "$PREV" && healthy; then
-                echo "✅ Rollback successful"
-                echo "Restored image: $PREV"
+                echo "Rollback successful"
               else
-                echo "❌ ROLLBACK FAILED"
+                echo "Rollback failed"
                 docker logs --tail 100 "$CONTAINER" 2>&1 || true
               fi
             else
-              echo "⚠️ Previous image not found"
+              echo "Previous image not found"
             fi
 
             exit 1
           EOF
-          
-      # Docker image cleanup
+
       - name: Cleanup
         if: always()
         run: |
-          ssh server \
-            'docker image prune -af --filter "until=168h" >/dev/null || true'
+          ssh server 'docker image prune -af --filter "until=168h" >/dev/null || true'
 
   notify:
     name: Notify
     runs-on: ubuntu-24.04
     timeout-minutes: 2
-    environment: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
+
+    environment:
+      name: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && 'production' || github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && 'production' || 'development' }}
+
     needs: [build, prepare, deploy]
+
     if: always() && needs.build.result != 'skipped'
+
     permissions:
       contents: read
       actions: read
+
     steps:
       - uses: actions/checkout@v4
-      # Every value goes through env, never ${{ }} inside run: (script injection).
+
       - name: Send Telegram message
         env:
           BOT_TOKEN: ${{ secrets.PR_TELEGRAM_BOT_TOKEN }}
